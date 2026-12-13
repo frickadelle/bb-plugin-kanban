@@ -229,7 +229,6 @@ describe("kanban plugin server", () => {
     );
     await repository.markPullRequestUnhealthy(
       "env-thread-2",
-      "unavailable",
       "PR backend down",
     );
 

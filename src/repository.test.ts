@@ -395,7 +395,7 @@ describe("BoardRepository", () => {
       fetchedAt: GENERATED_AT - 50,
     });
 
-    await repository.markPullRequestUnhealthy("env-1", "stale", "Timed out");
+    await repository.markPullRequestUnhealthy("env-1", "Timed out");
 
     expect(repository.getBoard({}).cards[0].pullRequest).toEqual({
       environmentId: "env-1",
@@ -421,7 +421,7 @@ describe("BoardRepository", () => {
       }),
     );
 
-    await repository.markPullRequestUnhealthy("env-404", "unavailable", "Provider offline");
+    await repository.markPullRequestUnhealthy("env-404", "Provider offline");
 
     expect(repository.getBoard({}).cards[0].pullRequest).toEqual({
       environmentId: "env-404",

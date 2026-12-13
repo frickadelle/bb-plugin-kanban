@@ -1121,4 +1121,43 @@ describe("createReconciler", () => {
     expect(publishChanged).toHaveBeenCalledTimes(1);
     expect(publishOrder).toHaveLength(1);
   });
+
+  it("keeps repeated lookup failures unavailable until the first successful lookup", async () => {
+    const source = new FakeBoardDataSource();
+    source.projects = [{ id: "p", name: "Project" }];
+    source.threadsByProject.set("p", [
+      makeThread({ id: "t", projectId: "p", environmentId: "e", runtimeState: "idle" }),
+    ]);
+    source.pullRequestErrors.set("e", new Error("offline"));
+    const { repository } = createRepositoryHarness();
+    const publishChanged = vi.fn();
+    const reconciler = createReconciler({ source, repository, publishChanged });
+
+    await reconciler.reconcileAll();
+    const first = repository.getBoard({});
+    await reconciler.reconcileAll();
+    expect(repository.getBoard({}).health).toBe("unavailable");
+    expect(repository.getBoard({})).toEqual(first);
+    expect(publishChanged).toHaveBeenCalledTimes(1);
+
+    source.pullRequestErrors.clear();
+    await reconciler.reconcileAll();
+    expect(repository.getBoard({}).health).toBe("fresh");
+  });
+
+  it("reconciles without building full UI snapshots for individual lookups", async () => {
+    const source = new FakeBoardDataSource();
+    source.projects = [{ id: "p", name: "Project" }];
+    const thread = makeThread({ id: "t", projectId: "p", environmentId: "e" });
+    source.threadsByProject.set("p", [thread]);
+    source.threadsById.set("t", thread);
+    source.pullRequestErrors.set("e", new Error("offline"));
+    const { repository } = createRepositoryHarness();
+    const getBoard = vi.spyOn(repository, "getBoard");
+    const reconciler = createReconciler({ source, repository, publishChanged: vi.fn() });
+
+    await reconciler.reconcileAll();
+    await reconciler.reconcileThread("t");
+    expect(getBoard).not.toHaveBeenCalled();
+  });
 });

@@ -367,78 +367,28 @@ export class BoardRepository {
       last_error: null,
     };
 
-    if (
-      existing &&
-      existing.number === nextRow.number &&
-      existing.title === nextRow.title &&
-      existing.url === nextRow.url &&
-      existing.state === nextRow.state &&
-      existing.is_draft === nextRow.is_draft &&
-      existing.health === nextRow.health &&
-      existing.last_error === nextRow.last_error
-    ) {
-      return;
-    }
-
-    this.transaction(() => {
-      this.db
-        .prepare(
-          `
-            insert into pr_snapshot (
-              environment_id,
-              number,
-              title,
-              url,
-              state,
-              is_draft,
-              health,
-              fetched_at,
-              last_error
-            ) values (
-              @environment_id,
-              @number,
-              @title,
-              @url,
-              @state,
-              @is_draft,
-              @health,
-              @fetched_at,
-              @last_error
-            )
-            on conflict(environment_id) do update set
-              number = excluded.number,
-              title = excluded.title,
-              url = excluded.url,
-              state = excluded.state,
-              is_draft = excluded.is_draft,
-              health = excluded.health,
-              fetched_at = excluded.fetched_at,
-              last_error = excluded.last_error
-          `,
-        )
-        .run(nextRow);
-      this.bumpRevision();
-    });
+    this.savePullRequest(existing, nextRow);
   }
 
   async markPullRequestUnhealthy(
     environmentId: string,
-    health: DataHealth,
     error: string,
   ): Promise<void> {
     const existing = this.getPullRequestRow(environmentId);
-    const nextRow = {
+    this.savePullRequest(existing, {
       environment_id: environmentId,
       number: existing?.number ?? UNAVAILABLE_PR_SENTINELS.number,
       title: existing?.title ?? UNAVAILABLE_PR_SENTINELS.title,
       url: existing?.url ?? UNAVAILABLE_PR_SENTINELS.url,
       state: existing?.state ?? "unavailable",
       is_draft: existing?.is_draft ?? 0,
-      health,
+      health: existing && existing.state !== "unavailable" ? "stale" : "unavailable",
       fetched_at: this.now(),
       last_error: error,
-    };
+    });
+  }
 
+  private savePullRequest(existing: PullRequestRow | undefined, nextRow: PullRequestRow): void {
     if (
       existing &&
       existing.number === nextRow.number &&
@@ -609,6 +559,16 @@ export class BoardRepository {
 
   getRevision(): number {
     return this.getSyncState().revision;
+  }
+
+  getTransition(threadId: string): Transition | null {
+    const row = this.getCardRow(threadId);
+    if (!row) return null;
+    return {
+      status: row.effective_status,
+      source: row.transition_source,
+      reason: row.transition_reason,
+    };
   }
 
   private getCardRow(threadId: string): (CardRow & {

@@ -1,7 +1,7 @@
-import type { CardProjection, PullRequestSnapshot, Transition } from "./domain";
+import type { CardProjection, PullRequestState } from "./domain";
 import { deriveAutomaticTransition } from "./transitions";
 import { BoardRepository } from "./repository";
-import type { BoardDataSource, SourcePullRequest, SourceThread } from "./server-adapter";
+import type { BoardDataSource, SourceThread } from "./server-adapter";
 
 interface ReconcilerOptions {
   source: BoardDataSource;
@@ -9,12 +9,6 @@ interface ReconcilerOptions {
   publishChanged: (payload: { revision: number }) => void;
   concurrency?: number;
   now?: () => number;
-}
-
-interface PullRequestResolution {
-  state: "none" | "fresh" | "unavailable";
-  snapshot?: SourcePullRequest;
-  error?: string;
 }
 
 export function createReconciler(options: ReconcilerOptions) {
@@ -67,8 +61,7 @@ export function createReconciler(options: ReconcilerOptions) {
       }
 
       for (const thread of eligibleThreads) {
-        const currentCard = getCard(thread.id);
-        await repository.upsertCard(buildUpsertCard(thread, currentCard));
+        await repository.upsertCard(buildUpsertCard(thread));
       }
 
       const prResolutions = await resolvePullRequests(
@@ -78,7 +71,7 @@ export function createReconciler(options: ReconcilerOptions) {
       );
 
       for (const thread of eligibleThreads) {
-        await applyThreadTransition(thread, prResolutions.get(thread.environmentId ?? "") ?? { state: "none" });
+        await applyThreadTransition(thread, prResolutions.get(thread.environmentId ?? "") ?? "none");
       }
 
       await repository.completeFullReconcile(seenThreadIds, now());
@@ -108,11 +101,10 @@ export function createReconciler(options: ReconcilerOptions) {
       return repository.getRevision();
     }
 
-    const currentCard = getCard(threadId);
-    await repository.upsertCard(buildUpsertCard(thread, currentCard));
+    await repository.upsertCard(buildUpsertCard(thread));
 
     const resolution = thread.environmentId === null
-      ? { state: "none" as const }
+      ? "none" as const
       : await resolvePullRequest(thread.environmentId);
 
     await applyThreadTransition(thread, resolution);
@@ -126,7 +118,7 @@ export function createReconciler(options: ReconcilerOptions) {
       .cards.filter((card) => card.environmentId === environmentId);
 
     for (const card of cards) {
-      await applyCardTransition(card, resolution);
+      await applyAutomaticTransition(card.threadId, card.runtimeState, resolution, card.effectiveStatus);
     }
 
     return repository.getRevision();
@@ -134,7 +126,7 @@ export function createReconciler(options: ReconcilerOptions) {
 
   async function resolvePullRequests(environmentIds: readonly string[]) {
     const uniqueEnvironmentIds = [...new Set(environmentIds)];
-    const resolutions = new Map<string, PullRequestResolution>();
+    const resolutions = new Map<string, PullRequestState>();
 
     await runWithConcurrency(uniqueEnvironmentIds, concurrency, async (environmentId) => {
       resolutions.set(environmentId, await resolvePullRequest(environmentId));
@@ -143,12 +135,12 @@ export function createReconciler(options: ReconcilerOptions) {
     return resolutions;
   }
 
-  async function resolvePullRequest(environmentId: string): Promise<PullRequestResolution> {
+  async function resolvePullRequest(environmentId: string): Promise<PullRequestState> {
     try {
       const pullRequest = await source.getPullRequest(environmentId);
       if (pullRequest === null) {
         await persistNoPullRequest(environmentId);
-        return { state: "none" };
+        return "none";
       }
 
       validatePullRequestUrl(pullRequest.url);
@@ -162,19 +154,10 @@ export function createReconciler(options: ReconcilerOptions) {
         health: "fresh",
         fetchedAt: now(),
       });
-      return { state: "fresh", snapshot: pullRequest };
+      return pullRequest.state;
     } catch (error) {
-      const message = toErrorMessage(error);
-      const existing = getPullRequest(environmentId);
-      await repository.markPullRequestUnhealthy(
-        environmentId,
-        existing ? "stale" : "unavailable",
-        message,
-      );
-      return {
-        state: "unavailable",
-        error: message,
-      };
+      await repository.markPullRequestUnhealthy(environmentId, toErrorMessage(error));
+      return "unavailable";
     }
   }
 
@@ -193,68 +176,28 @@ export function createReconciler(options: ReconcilerOptions) {
 
   async function applyThreadTransition(
     thread: SourceThread,
-    resolution: PullRequestResolution,
+    resolution: PullRequestState,
   ) {
-    const currentCard = getCard(thread.id);
-    if (!currentCard) {
-      return;
+    const current = repository.getTransition(thread.id);
+    if (current) {
+      await applyAutomaticTransition(thread.id, thread.runtimeState, resolution, current.status);
     }
-
-    await applyAutomaticTransition(
-      currentCard.threadId,
-      thread.runtimeState,
-      resolution,
-      currentCard.effectiveStatus,
-    );
-  }
-
-  async function applyCardTransition(card: CardProjection, resolution: PullRequestResolution) {
-    await applyAutomaticTransition(
-      card.threadId,
-      card.runtimeState,
-      resolution,
-      card.effectiveStatus,
-    );
   }
 
   async function applyAutomaticTransition(
     threadId: string,
     runtimeState: SourceThread["runtimeState"],
-    resolution: PullRequestResolution,
+    resolution: PullRequestState,
     currentStatus: CardProjection["effectiveStatus"],
   ) {
-    const transition = deriveTransition(runtimeState, resolution, currentStatus);
+    const transition = resolution === "unavailable"
+      ? deriveAutomaticTransition({ runtime: runtimeState, pullRequest: resolution, currentStatus })
+      : deriveAutomaticTransition({ runtime: runtimeState, pullRequest: resolution });
     await repository.applyTransition(threadId, transition);
   }
 
-  function deriveTransition(
-    runtimeState: SourceThread["runtimeState"],
-    resolution: PullRequestResolution,
-    currentStatus: CardProjection["effectiveStatus"],
-  ): Transition {
-    if (resolution.state === "unavailable") {
-      return deriveAutomaticTransition({
-        runtime: runtimeState,
-        pullRequest: "unavailable",
-        currentStatus,
-      });
-    }
-
-    if (resolution.state === "none") {
-      return deriveAutomaticTransition({
-        runtime: runtimeState,
-        pullRequest: "none",
-      });
-    }
-
-    return deriveAutomaticTransition({
-      runtime: runtimeState,
-      pullRequest: resolution.snapshot!.state,
-    });
-  }
-
-  function buildUpsertCard(thread: SourceThread, currentCard: CardProjection | null) {
-    const fallback = deriveAutomaticTransition({
+  function buildUpsertCard(thread: SourceThread) {
+    const current = repository.getTransition(thread.id) ?? deriveAutomaticTransition({
       runtime: thread.runtimeState,
       pullRequest: "none",
     });
@@ -266,22 +209,11 @@ export function createReconciler(options: ReconcilerOptions) {
       title: thread.title,
       providerId: thread.providerId,
       runtimeState: thread.runtimeState,
-      effectiveStatus: currentCard?.effectiveStatus ?? fallback.status,
-      transitionSource: currentCard?.transitionSource ?? fallback.source,
-      transitionReason: currentCard?.transitionReason ?? fallback.reason,
+      effectiveStatus: current.status,
+      transitionSource: current.source,
+      transitionReason: current.reason,
       threadUpdatedAt: thread.updatedAt,
     };
-  }
-
-  function getCard(threadId: string): CardProjection | null {
-    return repository.getBoard({}).cards.find((card) => card.threadId === threadId) ?? null;
-  }
-
-  function getPullRequest(environmentId: string): PullRequestSnapshot | null {
-    return (
-      repository.getBoard({}).cards.find((card) => card.environmentId === environmentId)?.pullRequest ??
-      null
-    );
   }
 
   function serializeThread(threadId: string, work: () => Promise<number>) {

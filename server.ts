@@ -153,8 +153,7 @@ function registerEventHandlers(
 }
 
 function assertCardPresent(repository: BoardRepository, threadId: string) {
-  const card = repository.getBoard({}).cards.find((entry) => entry.threadId === threadId);
-  if (!card) {
+  if (!repository.getTransition(threadId)) {
     throw new Error(MISSING_CARD_MESSAGE);
   }
 }
